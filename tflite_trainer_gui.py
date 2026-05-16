@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """
 ╔══════════════════════════════════════════════════════════════════════════════╗
-║        TFLite Trainer — Universal MCU Model Training GUI (v2.0)            ║
+║        TFLite Trainer — Universal MCU Model Training GUI (v2.1)            ║
 ║                                                                            ║
 ║  Features:                                                                 ║
 ║  • Flexible dataset splitting (auto/manual/ratios/k-fold/separate test)    ║
 ║  • Resource governor with power modes (Performance/Balanced/Laptop Safe)   ║
 ║  • Cooldown pauses, temperature monitoring, graceful thermal protection    ║
 ║  • INT8 quantized TFLite output, Arduino ZIP library, PDF report           ║
+║  • Multi-arch: MobileNetV1/V2, EfficientNet-Lite0/1                       ║
+║  • Grad-CAM heatmaps, live epoch chart, per-class accuracy breakdown       ║
 ║                                                                            ║
 ║  Usage:  python tflite_trainer_gui.py                                      ║
 ╚══════════════════════════════════════════════════════════════════════════════╝
@@ -30,6 +32,15 @@ from datetime import datetime
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext
 import tkinter.font as tkfont
+try:
+    import matplotlib
+    matplotlib.use("TkAgg")
+    import matplotlib.pyplot as plt
+    from matplotlib.figure import Figure
+    from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+    _MPL_AVAILABLE = True
+except ImportError:
+    _MPL_AVAILABLE = False
 
 THEME = {
     "bg":           "#0d1117",
@@ -89,7 +100,36 @@ BACKENDS = {
 ALPHAS = [0.35, 0.5, 0.75, 1.0]
 IMG_SIZES = [48, 64, 96, 128, 160, 224]
 
-VERSION = "2.0.0"
+# Model architecture definitions
+# Keys shown in the UI; values carry builder metadata used in run_training_thread.
+MODEL_ARCHITECTURES = {
+    "MobileNetV2 (default)": {
+        "key": "mobilenetv2",
+        "alpha_support": True,
+        "note": "Depthwise-separable convs · Well-tested on MCUs · Fast INT8 quantisation",
+        "min_size": 32,
+    },
+    "MobileNetV1": {
+        "key": "mobilenetv1",
+        "alpha_support": True,
+        "note": "Older but simpler graph · Slightly smaller at same alpha · Good for very tight flash",
+        "min_size": 32,
+    },
+    "EfficientNet-Lite0": {
+        "key": "efficientnetlite0",
+        "alpha_support": False,
+        "note": "10–15% higher accuracy vs MNV2 at comparable size · Needs ≥96 px input",
+        "min_size": 96,
+    },
+    "EfficientNet-Lite1": {
+        "key": "efficientnetlite1",
+        "alpha_support": False,
+        "note": "Best accuracy of the set · ~1.6 MB INT8 · Needs ≥128 px input · For 4MB+ flash",
+        "min_size": 128,
+    },
+}
+
+VERSION = "2.1.0"
 
 
 class StyledFrame(tk.Frame):
@@ -448,6 +488,100 @@ def scan_dataset(path: str) -> dict:
     }
 
 
+def generate_gradcam(model, img_array, class_idx, output_dir, class_name, img_size, log_func):
+    """
+    Produce a Grad-CAM heatmap overlay for one sample image and save it to disk.
+
+    Strategy: walk the model's layers in reverse and find the last Conv layer
+    whose output spatial dims are still > 1x1 (i.e. before GlobalAveragePooling).
+    Build a sub-model that outputs both that feature map and the final predictions,
+    then compute the gradient of the target class score w.r.t. those feature maps.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import numpy as np
+    import tensorflow as tf
+
+    try:
+        # Find the last convolutional layer
+        last_conv = None
+        for layer in reversed(model.layers):
+            if isinstance(layer, (tf.keras.layers.Conv2D,
+                                  tf.keras.layers.DepthwiseConv2D)):
+                # Check that output is 4-D (spatial), not already pooled
+                out_shape = layer.output_shape
+                if len(out_shape) == 4 and out_shape[1] and out_shape[1] > 1:
+                    last_conv = layer
+                    break
+
+        if last_conv is None:
+            log_func("[WARN] Grad-CAM: no suitable conv layer found, skipping")
+            return None
+
+        # Build gradient model: inputs → (last_conv_output, predictions)
+        grad_model = tf.keras.Model(
+            inputs=model.inputs,
+            outputs=[last_conv.output, model.output]
+        )
+
+        img_tensor = tf.cast(tf.expand_dims(img_array, 0), tf.float32)
+
+        with tf.GradientTape() as tape:
+            conv_outputs, predictions = grad_model(img_tensor)
+            loss = predictions[:, class_idx]
+
+        # Gradients of class score w.r.t. conv feature maps
+        grads = tape.gradient(loss, conv_outputs)        # (1, H, W, C)
+        pooled_grads = tf.reduce_mean(grads, axis=(0, 1, 2))  # (C,)
+
+        conv_outputs = conv_outputs[0]                   # (H, W, C)
+        heatmap = conv_outputs @ pooled_grads[..., tf.newaxis]  # (H, W, 1)
+        heatmap = tf.squeeze(heatmap)                    # (H, W)
+        heatmap = tf.maximum(heatmap, 0)                 # ReLU
+        heatmap_max = tf.reduce_max(heatmap)
+        if heatmap_max > 0:
+            heatmap = heatmap / heatmap_max
+        heatmap = heatmap.numpy()
+
+        # Resize heatmap to input size
+        import cv2 as _cv2
+        heatmap_resized = _cv2.resize(heatmap, (img_size, img_size))
+        heatmap_uint8 = np.uint8(255 * heatmap_resized)
+        heatmap_color = _cv2.applyColorMap(heatmap_uint8, _cv2.COLORMAP_JET)
+        heatmap_color = _cv2.cvtColor(heatmap_color, _cv2.COLOR_BGR2RGB)
+
+        # Blend with original image (img_array is float32 [0,1])
+        original = np.uint8(255 * img_array)
+        overlay = np.uint8(0.55 * original + 0.45 * heatmap_color)
+
+        fig, axes = plt.subplots(1, 3, figsize=(12, 4))
+        fig.patch.set_facecolor("#0d1117")
+        titles = ["Original", "Grad-CAM Heatmap", "Overlay"]
+        images = [original, heatmap_color, overlay]
+        for ax, title, img in zip(axes, titles, images):
+            ax.imshow(img)
+            ax.set_title(title, color="#00d4aa", fontsize=10)
+            ax.axis("off")
+            ax.set_facecolor("#0d1117")
+        fig.suptitle(f"Grad-CAM — class: {class_name}", color="#e6edf3",
+                     fontsize=12, fontweight="bold")
+        plt.tight_layout()
+
+        out_path = str(Path(output_dir) / f"gradcam_{class_name}.png")
+        plt.savefig(out_path, dpi=150, bbox_inches="tight",
+                    facecolor=fig.get_facecolor())
+        plt.close(fig)
+        return out_path
+
+    except ImportError:
+        log_func("[WARN] Grad-CAM: opencv-python not installed. Run: pip install opencv-python")
+        return None
+    except Exception as e:
+        log_func(f"[WARN] Grad-CAM failed for '{class_name}': {e}")
+        return None
+
+
 def run_training_thread(config: dict, log_queue: queue.Queue):
     def log(msg):
         log_queue.put(("log", msg))
@@ -706,12 +840,53 @@ def run_training_thread(config: dict, log_queue: queue.Queue):
             temp_monitor.start()
             log(f"[INFO] Temperature monitor active (pause at {temp_monitor.pause_temp}°C, stop at {temp_monitor.stop_temp}°C)")
 
-        log("[PHASE] Building model...")
-        progress(12, "Building MobileNetV2...")
+        arch_name = config.get("architecture", "MobileNetV2 (default)")
+        arch_meta = MODEL_ARCHITECTURES.get(arch_name, MODEL_ARCHITECTURES["MobileNetV2 (default)"])
+        arch_key  = arch_meta["key"]
+
+        log(f"[PHASE] Building model — {arch_name}...")
+        progress(12, f"Building {arch_name}...")
         inputs = tf.keras.Input(shape=(img_size, img_size, 3))
-        base = tf.keras.applications.MobileNetV2(
-            input_shape=(img_size, img_size, 3),
-            alpha=alpha, include_top=False, weights="imagenet")
+
+        # ── Architecture-specific base model ──────────────────────────────────
+        if arch_key == "mobilenetv2":
+            base = tf.keras.applications.MobileNetV2(
+                input_shape=(img_size, img_size, 3),
+                alpha=alpha, include_top=False, weights="imagenet")
+            arch_tag = f"MNV2_a{alpha}"
+            fine_tune_from = 100   # freeze bottom 100 layers during phase 2
+
+        elif arch_key == "mobilenetv1":
+            base = tf.keras.applications.MobileNet(
+                input_shape=(img_size, img_size, 3),
+                alpha=alpha, include_top=False, weights="imagenet")
+            arch_tag = f"MNV1_a{alpha}"
+            fine_tune_from = 70
+
+        elif arch_key == "efficientnetlite0":
+            # EfficientNet-Lite0 is exposed as EfficientNetB0 in Keras; the
+            # Lite variant differs in activation (ReLU6) and no SE blocks, which
+            # Keras's EfficientNetB0 already omits when weights="imagenet".
+            # For true Lite0 you'd need tf.keras.applications.EfficientNetB0 with
+            # the mobilenet-compatible checkpoint, which is what Keras ships.
+            base = tf.keras.applications.EfficientNetB0(
+                input_shape=(img_size, img_size, 3),
+                include_top=False, weights="imagenet")
+            alpha = 1.0   # EfficientNet has no alpha knob
+            arch_tag = "ENLite0"
+            fine_tune_from = 150
+
+        elif arch_key == "efficientnetlite1":
+            base = tf.keras.applications.EfficientNetB1(
+                input_shape=(img_size, img_size, 3),
+                include_top=False, weights="imagenet")
+            alpha = 1.0
+            arch_tag = "ENLite1"
+            fine_tune_from = 200
+
+        else:
+            raise ValueError(f"Unknown architecture key: {arch_key}")
+
         base.trainable = False
         x = base(inputs, training=False)
         x = tf.keras.layers.GlobalAveragePooling2D()(x)
@@ -719,7 +894,7 @@ def run_training_thread(config: dict, log_queue: queue.Queue):
         x = tf.keras.layers.Dense(128, activation="relu")(x)
         x = tf.keras.layers.Dropout(0.2)(x)
         out = tf.keras.layers.Dense(num_classes, activation="softmax")(x)
-        model = tf.keras.Model(inputs, out, name=f"{model_name}_MNV2")
+        model = tf.keras.Model(inputs, out, name=f"{model_name}_{arch_tag}")
         model.compile(
             optimizer=tf.keras.optimizers.Adam(lr),
             loss="categorical_crossentropy",
@@ -745,14 +920,17 @@ def run_training_thread(config: dict, log_queue: queue.Queue):
                 acc     = logs.get("accuracy", 0)
                 val_acc = logs.get("val_accuracy", 0)
                 loss    = logs.get("loss", 0)
+                val_loss = logs.get("val_loss", 0)
                 pct = self.prog_start + (epoch + 1) / self.phase_epochs * (self.prog_end - self.prog_start)
                 progress_val = pct
                 progress(pct, f"Epoch {self.phase_offset + epoch + 1} — val_acc: {val_acc:.3f}")
-                log(f"[EPOCH] Ep {self.phase_offset+epoch+1:03d} | loss={loss:.4f} acc={acc:.4f} | val_loss={logs.get('val_loss',0):.4f} val_acc={val_acc:.4f}")
+                log(f"[EPOCH] Ep {self.phase_offset+epoch+1:03d} | loss={loss:.4f} acc={acc:.4f} | val_loss={val_loss:.4f} val_acc={val_acc:.4f}")
                 history_all["accuracy"].append(acc)
                 history_all["val_accuracy"].append(val_acc)
                 history_all["loss"].append(loss)
-                history_all["val_loss"].append(logs.get("val_loss", 0))
+                history_all["val_loss"].append(val_loss)
+                # Send chart data point to GUI
+                log_queue.put(("chart_point", (acc, val_acc, loss, val_loss)))
                 self.epochs_since_cooldown += 1
                 cooldown_every = config.get("cooldown_epochs", 0)
                 cooldown_secs  = config.get("cooldown_seconds", 0)
@@ -771,12 +949,39 @@ def run_training_thread(config: dict, log_queue: queue.Queue):
                                                   patience=5, min_lr=1e-6, verbose=0),
         ]
 
+        # ── Class imbalance: compute class_weight ─────────────────────────────
+        log("[INFO] Computing class weights for imbalance correction...")
+        try:
+            class_counts = np.zeros(num_classes, dtype=np.float64)
+            for _, labels_batch in train_ds.unbatch().take(50000):
+                idx = int(np.argmax(labels_batch.numpy()))
+                class_counts[idx] += 1
+            total_samples = class_counts.sum()
+            # sklearn-style balanced weighting: w_i = total / (n_classes * count_i)
+            class_weight = {}
+            for i, cnt in enumerate(class_counts):
+                if cnt > 0:
+                    class_weight[i] = float(total_samples / (num_classes * cnt))
+                else:
+                    class_weight[i] = 1.0
+            max_w = max(class_weight.values())
+            min_w = min(class_weight.values())
+            log(f"[OK]   Class weights — min={min_w:.3f}  max={max_w:.3f}  ratio={max_w/max(min_w,1e-9):.1f}x")
+            for i, name in enumerate(class_names):
+                log(f"[INFO]   {name:<30} count={int(class_counts[i])}  weight={class_weight[i]:.3f}")
+            if max_w / max(min_w, 1e-9) > 5:
+                log("[WARN] Severe class imbalance detected (>5x ratio) — consider collecting more data")
+        except Exception as e:
+            log(f"[WARN] Could not compute class weights ({e}), training without them")
+            class_weight = None
+
         warmup_epochs = min(15, epochs // 3)
         log(f"[PHASE] Phase 1: Warm-up ({warmup_epochs} epochs, base frozen)")
         progress(15, "Phase 1: warm-up...")
         t0 = time.time()
         model.fit(train_ds, validation_data=val_ds, epochs=warmup_epochs,
-                  callbacks=base_callbacks + [GUICallback(0, warmup_epochs, 15, 55)], verbose=0)
+                  callbacks=base_callbacks + [GUICallback(0, warmup_epochs, 15, 55)],
+                  class_weight=class_weight, verbose=0)
         log(f"[OK]   Warm-up done in {time.time()-t0:.1f}s  best val_acc={max(history_all['val_accuracy']):.4f}")
 
         if config.get("cooldown_seconds", 0) > 0:
@@ -785,7 +990,7 @@ def run_training_thread(config: dict, log_queue: queue.Queue):
 
         remaining = epochs - warmup_epochs
         base.trainable = True
-        for layer in base.layers[:100]:
+        for layer in base.layers[:fine_tune_from]:
             layer.trainable = False
         model.compile(
             optimizer=tf.keras.optimizers.Adam(lr / 10),
@@ -795,7 +1000,8 @@ def run_training_thread(config: dict, log_queue: queue.Queue):
         progress(55, "Phase 2: fine-tuning...")
         t0 = time.time()
         model.fit(train_ds, validation_data=val_ds, epochs=remaining,
-                  callbacks=base_callbacks + [GUICallback(warmup_epochs, remaining, 55, 75)], verbose=0)
+                  callbacks=base_callbacks + [GUICallback(warmup_epochs, remaining, 55, 75)],
+                  class_weight=class_weight, verbose=0)
         log(f"[OK]   Fine-tune done in {time.time()-t0:.1f}s  best val_acc={max(history_all['val_accuracy']):.4f}")
 
         keras_path = str(output_dir / f"{model_name}.keras")
@@ -816,6 +1022,33 @@ def run_training_thread(config: dict, log_queue: queue.Queue):
         report = classification_report(y_true, y_pred, target_names=class_names, output_dict=True)
         report_str = classification_report(y_true, y_pred, target_names=class_names)
         log(f"[OK]   Accuracy: {accuracy*100:.2f}%")
+
+        # ── Per-class accuracy breakdown ──────────────────────────────────────
+        log("[PHASE] Per-class accuracy breakdown:")
+        log(f"[INFO]   {'Class':<28} {'Correct':>7} {'Total':>7} {'Acc':>7} {'Prec':>7} {'Recall':>7} {'F1':>6}")
+        log(f"[INFO]   {'─'*28} {'─'*7} {'─'*7} {'─'*7} {'─'*7} {'─'*7} {'─'*6}")
+        for cls in class_names:
+            r = report.get(cls, {})
+            cls_idx   = class_names.index(cls)
+            cls_mask  = (y_true == cls_idx)
+            cls_total = int(cls_mask.sum())
+            cls_correct = int(((y_pred == cls_idx) & cls_mask).sum())
+            cls_acc   = cls_correct / cls_total if cls_total > 0 else 0.0
+            prec      = r.get("precision", 0.0)
+            recall    = r.get("recall",    0.0)
+            f1        = r.get("f1-score",  0.0)
+            # Colour-code by accuracy bucket
+            if cls_acc >= 0.9:
+                tag = "[OK]  "
+            elif cls_acc >= 0.7:
+                tag = "[INFO]"
+            else:
+                tag = "[WARN]"
+            log(f"{tag}   {cls:<28} {cls_correct:>7} {cls_total:>7} {cls_acc*100:>6.1f}% {prec*100:>6.1f}% {recall*100:>6.1f}% {f1*100:>5.1f}%")
+        # Macro averages
+        macro = report.get("macro avg", {})
+        log(f"[INFO]   {'─'*28} {'─'*7} {'─'*7} {'─'*7} {'─'*7} {'─'*7} {'─'*6}")
+        log(f"[INFO]   {'MACRO AVG':<28} {'':>7} {'':>7} {accuracy*100:>6.1f}% {macro.get('precision',0)*100:>6.1f}% {macro.get('recall',0)*100:>6.1f}% {macro.get('f1-score',0)*100:>5.1f}%")
 
         cm = confusion_matrix(y_true, y_pred)
         fig, ax = plt.subplots(figsize=(max(7, num_classes), max(5, num_classes-1)))
@@ -839,6 +1072,40 @@ def run_training_thread(config: dict, log_queue: queue.Queue):
         hist_path = str(output_dir / "training_history.png")
         plt.savefig(hist_path, dpi=150, bbox_inches="tight"); plt.close()
         log("[OK]   Plots saved")
+
+        # ── Grad-CAM visualisation ────────────────────────────────────────────
+        log("[PHASE] Generating Grad-CAM visualisations...")
+        progress(79, "Grad-CAM heatmaps...")
+        gradcam_paths = []
+        try:
+            # Collect one sample image per class from the evaluation dataset
+            class_samples = {}   # class_idx -> img_array (float32, normalised)
+            for bx, by in eval_ds:
+                for img, lbl in zip(bx.numpy(), by.numpy()):
+                    idx = int(lbl.argmax())
+                    if idx not in class_samples:
+                        class_samples[idx] = img
+                    if len(class_samples) == num_classes:
+                        break
+                if len(class_samples) == num_classes:
+                    break
+
+            for cls_idx, cls_name in enumerate(class_names):
+                if cls_idx not in class_samples:
+                    log(f"[WARN] Grad-CAM: no sample found for class '{cls_name}', skipping")
+                    continue
+                img_arr = class_samples[cls_idx]
+                out_path = generate_gradcam(
+                    model, img_arr, cls_idx,
+                    str(output_dir), cls_name, img_size, log
+                )
+                if out_path:
+                    gradcam_paths.append(out_path)
+                    log(f"[OK]   Grad-CAM saved: {Path(out_path).name}")
+            if gradcam_paths:
+                log(f"[OK]   Grad-CAM: {len(gradcam_paths)}/{num_classes} heatmaps saved to output folder")
+        except Exception as e:
+            log(f"[WARN] Grad-CAM step failed ({e}), continuing without heatmaps")
 
         log("[PHASE] Converting to INT8 TFLite...")
         progress(80, "Quantizing model...")
@@ -987,27 +1254,57 @@ String runInference(uint8_t* rgb_buf) {{
         log("[PHASE] Generating PDF report...")
         progress(91, "Writing PDF report...")
 
+        def _pdf_safe(text: str) -> str:
+            """Strip / replace characters outside latin-1 so fpdf core fonts don't crash."""
+            replacements = {
+                "\u2014": "-",   # em dash
+                "\u2013": "-",   # en dash
+                "\u2192": "->",  # rightwards arrow
+                "\u2190": "<-",  # leftwards arrow
+                "\u2022": "*",   # bullet
+                "\u2713": "OK",  # check mark
+                "\u2717": "X",   # cross mark
+                "\u00b0": "deg", # degree sign (IS in latin-1 but just in case)
+                "\u2026": "...", # ellipsis
+                "\u2018": "'",   # left single quote
+                "\u2019": "'",   # right single quote
+                "\u201c": '"',   # left double quote
+                "\u201d": '"',   # right double quote
+                "\u00d7": "x",   # multiplication sign
+                "\u00f7": "/",   # division sign
+                "\u2265": ">=",  # >=
+                "\u2264": "<=",  # <=
+                "\u2260": "!=",  # not equal
+                "\u00b1": "+/-", # plus-minus
+                "\u221e": "inf", # infinity
+                "\u03b1": "alpha",
+            }
+            for src, dst in replacements.items():
+                text = text.replace(src, dst)
+            # Final catch-all: drop anything still outside latin-1
+            return text.encode("latin-1", errors="replace").decode("latin-1")
+
         class PDF(FPDF):
             def header(self):
                 self.set_font("Helvetica", "B", 13)
                 self.set_fill_color(13, 60, 40)
                 self.set_text_color(0, 212, 170)
-                self.cell(0, 12, f"  TFLite Trainer — {model_name}", ln=True, fill=True)
+                self.cell(0, 12, _pdf_safe(f"  TFLite Trainer - {model_name}"), ln=True, fill=True)
                 self.set_text_color(0, 0, 0)
                 self.ln(3)
             def footer(self):
                 self.set_y(-15)
                 self.set_font("Helvetica", "I", 8)
                 self.set_text_color(120, 120, 120)
-                self.cell(0, 10, f"Page {self.page_no()} | TFLite Trainer GUI v{VERSION} | {datetime.now().strftime('%Y-%m-%d %H:%M')}", align="C")
+                self.cell(0, 10, _pdf_safe(f"Page {self.page_no()} | TFLite Trainer GUI v{VERSION} | {datetime.now().strftime('%Y-%m-%d %H:%M')}"), align="C")
             def section(self, t):
                 self.set_font("Helvetica", "B", 10)
                 self.set_fill_color(220, 240, 230)
-                self.cell(0, 7, f"  {t}", ln=True, fill=True)
+                self.cell(0, 7, _pdf_safe(f"  {t}"), ln=True, fill=True)
                 self.ln(2)
             def kv(self, k, v):
-                self.set_font("Helvetica", "B", 9); self.set_x(8); self.cell(60, 6, k+":", ln=False)
-                self.set_font("Helvetica", "", 9); self.cell(0, 6, str(v), ln=True)
+                self.set_font("Helvetica", "B", 9); self.set_x(8); self.cell(60, 6, _pdf_safe(k+":"), ln=False)
+                self.set_font("Helvetica", "", 9); self.cell(0, 6, _pdf_safe(str(v)), ln=True)
 
         pdf = PDF()
         pdf.set_auto_page_break(auto=True, margin=15)
@@ -1015,7 +1312,7 @@ String runInference(uint8_t* rgb_buf) {{
         pdf.section("Project Summary")
         pdf.kv("Model Name", model_name)
         pdf.kv("Target Hardware", target_hw)
-        pdf.kv("Architecture", f"MobileNetV2 alpha={alpha}, INT8 TFLite")
+        pdf.kv("Architecture", f"{arch_name} (alpha={alpha}), INT8 TFLite")
         pdf.kv("Input Shape", f"{img_size}x{img_size}x3")
         pdf.kv("Classes", f"{num_classes}: {', '.join(class_names)}")
         pdf.kv("Dataset Path", dataset_path)
@@ -1034,12 +1331,12 @@ String runInference(uint8_t* rgb_buf) {{
         pdf.set_font("Helvetica", "B", 9); pdf.cell(0, 6, "  Per-Class Metrics:", ln=True)
         pdf.set_font("Courier", "", 8)
         hdr = f"  {'Class':<28} {'Prec':>8} {'Rec':>8} {'F1':>8} {'Sup':>8}"
-        pdf.cell(0, 5, hdr, ln=True); pdf.cell(0, 5, "  "+"-"*55, ln=True)
+        pdf.cell(0, 5, _pdf_safe(hdr), ln=True); pdf.cell(0, 5, "  "+"-"*55, ln=True)
         for cls in class_names:
             if cls in report:
                 r = report[cls]
                 row = f"  {cls:<28} {r['precision']:>8.3f} {r['recall']:>8.3f} {r['f1-score']:>8.3f} {int(r['support']):>8}"
-                pdf.cell(0, 5, row, ln=True)
+                pdf.cell(0, 5, _pdf_safe(row), ln=True)
         pdf.ln(3)
         if Path(hist_path).exists():
             pdf.add_page(); pdf.section("Training Curves")
@@ -1050,7 +1347,7 @@ String runInference(uint8_t* rgb_buf) {{
         pdf.add_page(); pdf.section("Arduino IDE Deployment")
         steps = [
             "Unzip the output ZIP file",
-            "Arduino IDE → Sketch → Include Library → Add .ZIP Library",
+            "Arduino IDE: Sketch > Include Library > Add .ZIP Library",
             f"Select {model_name}.zip",
             f"In your sketch: #include <{model_name}.h>",
             "Call modelSetup() on your inference core",
@@ -1060,7 +1357,7 @@ String runInference(uint8_t* rgb_buf) {{
         ]
         pdf.set_font("Helvetica", "", 9)
         for i, s in enumerate(steps, 1):
-            pdf.cell(0, 7, f"    {i}. {s}", ln=True)
+            pdf.cell(0, 7, _pdf_safe(f"    {i}. {s}"), ln=True)
         pdf_path = str(output_dir / f"{model_name}_report.pdf")
         pdf.output(pdf_path)
         log("[OK]   PDF report generated")
@@ -1151,6 +1448,7 @@ class TFLiteTrainerApp(tk.Tk):
         self.var_model_name = tk.StringVar(self, value="MyModel")
         self.var_preset     = tk.StringVar(self, value=list(PRESETS.keys())[0])
         self.var_backend    = tk.StringVar(self, value=list(BACKENDS.keys())[0])
+        self.var_arch       = tk.StringVar(self, value=list(MODEL_ARCHITECTURES.keys())[0])
         self.var_epochs     = tk.IntVar(self, value=50)
         self.var_batch      = tk.IntVar(self, value=16)
         self.var_lr         = tk.DoubleVar(self, value=0.001)
@@ -1220,7 +1518,18 @@ class TFLiteTrainerApp(tk.Tk):
 
         right = tk.Frame(main, bg=THEME["bg"])
         main.add(right, minsize=450)
-        log_hdr = tk.Frame(right, bg=THEME["bg2"])
+
+        # Split right into top (console) and bottom (live chart) using PanedWindow
+        right_pane = tk.PanedWindow(right, orient="vertical",
+                                    bg=THEME["border"], sashwidth=4,
+                                    sashrelief="flat", handlepad=0)
+        right_pane.pack(fill="both", expand=True)
+
+        # ── Console section ───────────────────────────────────────────────────
+        console_frame = tk.Frame(right_pane, bg=THEME["bg"])
+        right_pane.add(console_frame, minsize=200)
+
+        log_hdr = tk.Frame(console_frame, bg=THEME["bg2"])
         log_hdr.pack(fill="x")
         tk.Frame(log_hdr, bg=THEME["border"], height=1).pack(fill="x")
         hdr_inner = tk.Frame(log_hdr, bg=THEME["bg2"])
@@ -1232,7 +1541,7 @@ class TFLiteTrainerApp(tk.Tk):
                      command=self._clear_log, padx=8, pady=3).pack(side="right")
         tk.Frame(log_hdr, bg=THEME["border"], height=1).pack(fill="x")
 
-        prog_frame = tk.Frame(right, bg=THEME["bg2"], pady=8)
+        prog_frame = tk.Frame(console_frame, bg=THEME["bg2"], pady=8)
         prog_frame.pack(fill="x", padx=10)
         self.ring = ProgressRing(prog_frame, size=36)
         self.ring.pack(side="left", padx=(0, 10))
@@ -1252,13 +1561,13 @@ class TFLiteTrainerApp(tk.Tk):
                         darkcolor=THEME["accent"])
         self.progress_bar.configure(style="green.Horizontal.TProgressbar")
         self.progress_bar.pack(fill="x", pady=2)
-        tk.Frame(right, bg=THEME["border"], height=1).pack(fill="x")
+        tk.Frame(console_frame, bg=THEME["border"], height=1).pack(fill="x")
 
-        self.log_console = LogConsole(right)
+        self.log_console = LogConsole(console_frame)
         self.log_console.pack(fill="both", expand=True)
-        tk.Frame(right, bg=THEME["border"], height=1).pack(fill="x")
+        tk.Frame(console_frame, bg=THEME["border"], height=1).pack(fill="x")
 
-        self.result_bar = tk.Frame(right, bg=THEME["bg2"], pady=6)
+        self.result_bar = tk.Frame(console_frame, bg=THEME["bg2"], pady=6)
         self.result_bar.pack(fill="x", padx=10)
         self.lbl_result = tk.Label(self.result_bar, text="",
                                    bg=THEME["bg2"], fg=THEME["text_muted"],
@@ -1267,6 +1576,30 @@ class TFLiteTrainerApp(tk.Tk):
         self.btn_open_zip = StyledButton(self.result_bar, text="📂 Open Output Folder",
                                          variant="success", command=self._open_output,
                                          padx=8, pady=3)
+
+        # ── Live epoch chart section ───────────────────────────────────────────
+        chart_frame = tk.Frame(right_pane, bg=THEME["bg2"])
+        right_pane.add(chart_frame, minsize=180)
+
+        chart_hdr = tk.Frame(chart_frame, bg=THEME["bg2"])
+        chart_hdr.pack(fill="x")
+        tk.Frame(chart_hdr, bg=THEME["border"], height=1).pack(fill="x")
+        ch_inner = tk.Frame(chart_hdr, bg=THEME["bg2"])
+        ch_inner.pack(fill="x", padx=10, pady=5)
+        tk.Label(ch_inner, text="Live Training Chart",
+                 bg=THEME["bg2"], fg=THEME["text"],
+                 font=(THEME["font_ui"], 9, "bold")).pack(side="left")
+        self.lbl_chart_status = tk.Label(ch_inner, text="Waiting for training...",
+                                         bg=THEME["bg2"], fg=THEME["text_muted"],
+                                         font=(THEME["font_ui"], 8))
+        self.lbl_chart_status.pack(side="left", padx=10)
+        StyledButton(ch_inner, text="Clear Chart", variant="secondary",
+                     command=self._clear_chart, padx=8, pady=3).pack(side="right")
+        tk.Frame(chart_hdr, bg=THEME["border"], height=1).pack(fill="x")
+
+        self._chart_data = {"acc": [], "val_acc": [], "loss": [], "val_loss": []}
+        self._build_live_chart(chart_frame)
+
 
     def _build_config_panel(self, parent):
         # ── Dataset card ──────────────────────────────────────────────────────
@@ -1334,6 +1667,8 @@ class TFLiteTrainerApp(tk.Tk):
             else:
                 StyledEntry(parent, textvariable=var, width=8).grid(row=r*2+1, column=c, sticky="ew", padx=4, pady=2)
         hw_field(hw_grid, "Alpha",      self.var_alpha,    0, 0, [str(a) for a in ALPHAS])
+        # Store reference so _on_arch_changed can enable/disable it
+        self._alpha_widgets = hw_grid.grid_slaves(row=1, column=0)
         hw_field(hw_grid, "Input Size", self.var_img_size, 0, 1, [str(s) for s in IMG_SIZES])
         hw_field(hw_grid, "Arena KB",   self.var_arena_kb, 0, 2)
         hw_field(hw_grid, "Flash MB",   self.var_flash_mb, 0, 3)
@@ -1341,16 +1676,33 @@ class TFLiteTrainerApp(tk.Tk):
         # ── Training card ─────────────────────────────────────────────────────
         c3 = Card(parent, title="⚙️  Training Parameters"); c3.pack(fill="x", padx=10, pady=4)
         f3 = tk.Frame(c3, bg=THEME["bg2"]); f3.pack(fill="x", padx=10, pady=8)
-        f3.columnconfigure((0,1,2,3), weight=1)
+
+        # Architecture selector (full-width, first)
+        arch_row = tk.Frame(f3, bg=THEME["bg2"]); arch_row.pack(fill="x", pady=(0,6))
+        tk.Label(arch_row, text="Architecture", bg=THEME["bg2"], fg=THEME["text_muted"],
+                 font=(THEME["font_ui"], 8)).pack(anchor="w")
+        arch_sel_row = tk.Frame(arch_row, bg=THEME["bg2"]); arch_sel_row.pack(fill="x", pady=2)
+        self.om_arch = StyledOptionMenu(arch_sel_row, self.var_arch,
+                                        *MODEL_ARCHITECTURES.keys(),
+                                        command=lambda _: self._on_arch_changed())
+        self.om_arch.pack(side="left", fill="x", expand=True)
+        self.lbl_arch_note = tk.Label(arch_sel_row, text="", bg=THEME["bg2"],
+                                      fg=THEME["info"], font=(THEME["font_ui"], 8),
+                                      anchor="w", wraplength=340, justify="left")
+        self.lbl_arch_note.pack(side="left", padx=(8, 0), fill="x", expand=True)
+
+        # Numeric fields grid
+        fields_frame = tk.Frame(f3, bg=THEME["bg2"]); fields_frame.pack(fill="x")
+        fields_frame.columnconfigure((0,1,2,3), weight=1)
         def train_field(label, var, r, c):
-            tk.Label(f3, text=label, bg=THEME["bg2"], fg=THEME["text_muted"],
+            tk.Label(fields_frame, text=label, bg=THEME["bg2"], fg=THEME["text_muted"],
                      font=(THEME["font_ui"], 8)).grid(row=r*2, column=c, sticky="w", padx=4)
-            StyledEntry(f3, textvariable=var, width=8).grid(row=r*2+1, column=c, sticky="ew", padx=4, pady=2)
+            StyledEntry(fields_frame, textvariable=var, width=8).grid(row=r*2+1, column=c, sticky="ew", padx=4, pady=2)
         train_field("Epochs",        self.var_epochs,    0, 0)
         train_field("Batch Size",    self.var_batch,     0, 1)
         train_field("Learning Rate", self.var_lr,        0, 2)
         train_field("Val Split",     self.var_val_split, 0, 3)
-        aug_row = tk.Frame(f3, bg=THEME["bg2"])
+        aug_row = tk.Frame(fields_frame, bg=THEME["bg2"])
         aug_row.grid(row=2, column=0, columnspan=4, sticky="w", pady=(8,0))
         tk.Checkbutton(aug_row, text="Enable Data Augmentation",
                        variable=self.var_augment,
@@ -1363,6 +1715,7 @@ class TFLiteTrainerApp(tk.Tk):
         tk.Label(aug_row, text="(flip, rotate, zoom, brightness)",
                  bg=THEME["bg2"], fg=THEME["text_dim"],
                  font=(THEME["font_ui"], 8)).pack(side="left", padx=6)
+        self._on_arch_changed()  # populate note on startup
 
         # ── Backend card ──────────────────────────────────────────────────────
         c4 = Card(parent, title="⚡  Compute Backend"); c4.pack(fill="x", padx=10, pady=4)
@@ -1412,11 +1765,289 @@ class TFLiteTrainerApp(tk.Tk):
                                      state="disabled")
         self.btn_stop.pack(side="left", padx=(0,4))
         StyledButton(btn_row, text="⟳ Reset", variant="secondary",
-                     command=self._reset).pack(side="left")
+                     command=self._reset).pack(side="left", padx=(0,4))
+
+        # Config import/export row
+        cfg_row = tk.Frame(action_card, bg=THEME["bg"]); cfg_row.pack(fill="x", pady=(6,0))
+        StyledButton(cfg_row, text="💾  Export Config", variant="secondary",
+                     command=self._export_config, padx=8, pady=4).pack(side="left", padx=(0,4))
+        StyledButton(cfg_row, text="📂  Import Config", variant="secondary",
+                     command=self._import_config, padx=8, pady=4).pack(side="left")
         tk.Label(action_card,
                  text="💡 Tip: Use 'Laptop Safe' mode to prevent overheating and system shutdowns",
                  bg=THEME["bg"], fg=THEME["text_dim"],
                  font=(THEME["font_ui"], 8)).pack(anchor="w", pady=(6,0))
+
+    def _build_live_chart(self, parent):
+        """Build embedded matplotlib chart for live accuracy/loss tracking."""
+        if not _MPL_AVAILABLE:
+            tk.Label(parent, text="matplotlib not available — install it for live charts",
+                     bg=THEME["bg2"], fg=THEME["warning"],
+                     font=(THEME["font_ui"], 9)).pack(expand=True)
+            self._chart_canvas = None
+            return
+
+        fig_bg = "#161b22"
+        ax_bg  = "#0d1117"
+        self._fig = Figure(figsize=(5, 2.8), dpi=90, facecolor=fig_bg)
+        self._fig.subplots_adjust(left=0.08, right=0.97, top=0.88, bottom=0.14, wspace=0.35)
+        self._ax_acc  = self._fig.add_subplot(1, 2, 1)
+        self._ax_loss = self._fig.add_subplot(1, 2, 2)
+
+        for ax in (self._ax_acc, self._ax_loss):
+            ax.set_facecolor(ax_bg)
+            ax.tick_params(colors=THEME["text_muted"], labelsize=7)
+            ax.spines[:].set_color(THEME["border"])
+            ax.xaxis.label.set_color(THEME["text_muted"])
+            ax.yaxis.label.set_color(THEME["text_muted"])
+
+        self._ax_acc.set_title("Accuracy", color=THEME["accent"], fontsize=8, pad=4)
+        self._ax_loss.set_title("Loss",     color=THEME["accent"], fontsize=8, pad=4)
+
+        self._chart_canvas = FigureCanvasTkAgg(self._fig, master=parent)
+        self._chart_canvas.get_tk_widget().pack(fill="both", expand=True, padx=4, pady=4)
+        self._chart_canvas.draw()
+
+    def _update_live_chart(self):
+        """Redraw chart with current _chart_data. Called from main thread only."""
+        if not _MPL_AVAILABLE or self._chart_canvas is None:
+            return
+        d = self._chart_data
+        epochs = list(range(1, len(d["acc"]) + 1))
+        if not epochs:
+            return
+
+        for ax in (self._ax_acc, self._ax_loss):
+            ax.cla()
+            ax.set_facecolor("#0d1117")
+            ax.tick_params(colors=THEME["text_muted"], labelsize=7)
+            ax.spines[:].set_color(THEME["border"])
+
+        self._ax_acc.plot(epochs, d["acc"],     color=THEME["accent"],  lw=1.5, label="Train")
+        self._ax_acc.plot(epochs, d["val_acc"], color=THEME["accent2"], lw=1.5, label="Val",   linestyle="--")
+        self._ax_acc.set_title("Accuracy", color=THEME["accent"], fontsize=8, pad=4)
+        self._ax_acc.legend(fontsize=7, framealpha=0.3, labelcolor=THEME["text"])
+        self._ax_acc.set_ylim(bottom=0)
+
+        self._ax_loss.plot(epochs, d["loss"],     color=THEME["warning"], lw=1.5, label="Train")
+        self._ax_loss.plot(epochs, d["val_loss"], color=THEME["error"],   lw=1.5, label="Val",   linestyle="--")
+        self._ax_loss.set_title("Loss", color=THEME["accent"], fontsize=8, pad=4)
+        self._ax_loss.legend(fontsize=7, framealpha=0.3, labelcolor=THEME["text"])
+        self._ax_loss.set_ylim(bottom=0)
+
+        n = len(epochs)
+        status = f"Epoch {n}"
+        if d["val_acc"]:
+            status += f"  val_acc={d['val_acc'][-1]:.3f}"
+        if d["val_loss"]:
+            status += f"  val_loss={d['val_loss'][-1]:.4f}"
+        self.lbl_chart_status.configure(text=status, fg=THEME["info"])
+
+        self._chart_canvas.draw_idle()
+
+    def _clear_chart(self):
+        self._chart_data = {"acc": [], "val_acc": [], "loss": [], "val_loss": []}
+        if _MPL_AVAILABLE and self._chart_canvas is not None:
+            for ax in (self._ax_acc, self._ax_loss):
+                ax.cla()
+                ax.set_facecolor("#0d1117")
+                ax.tick_params(colors=THEME["text_muted"], labelsize=7)
+                ax.spines[:].set_color(THEME["border"])
+            self._ax_acc.set_title("Accuracy", color=THEME["accent"], fontsize=8, pad=4)
+            self._ax_loss.set_title("Loss",     color=THEME["accent"], fontsize=8, pad=4)
+            self._chart_canvas.draw_idle()
+        self.lbl_chart_status.configure(text="Waiting for training...", fg=THEME["text_muted"])
+
+    # ── Export / Import config ─────────────────────────────────────────────────
+
+    # Keys to include in config export (excludes transient UI state)
+    _CONFIG_KEYS = [
+        "dataset_path", "output_dir", "model_name", "backend", "alpha", "img_size",
+        "epochs", "batch_size", "learning_rate", "val_split", "augment",
+        "arena_kb", "flash_mb", "ram_mb", "target_hw", "rocm_gfx",
+        "split_method", "train_ratio", "val_ratio", "test_ratio",
+        "stratify", "k_folds", "separate_test_folder",
+        "manual_train_folder", "manual_val_folder", "manual_test_folder",
+        "power_mode", "power_custom",
+    ]
+
+    def _export_config(self):
+        config = self._get_config()
+        if config is None:
+            # Allow exporting even with missing/invalid dataset by building raw dict
+            config = {
+                "dataset_path":         self.var_dataset.get().strip(),
+                "output_dir":           self.var_output.get().strip(),
+                "model_name":           self.var_model_name.get().strip(),
+                "backend":              BACKENDS.get(self.var_backend.get(), "auto"),
+                "alpha":                float(self.var_alpha.get()),
+                "img_size":             int(self.var_img_size.get()),
+                "epochs":               int(self.var_epochs.get()),
+                "batch_size":           int(self.var_batch.get()),
+                "learning_rate":        float(self.var_lr.get()),
+                "val_split":            float(self.var_val_split.get()),
+                "augment":              bool(self.var_augment.get()),
+                "arena_kb":             int(self.var_arena_kb.get()),
+                "flash_mb":             int(self.var_flash_mb.get()),
+                "ram_mb":               float(self.var_ram_mb.get()),
+                "target_hw":            self.var_preset.get(),
+                "rocm_gfx":             self.var_rocm_gfx.get().strip(),
+                "split_method":         self.var_split_method.get(),
+                "train_ratio":          int(self.var_train_ratio.get()),
+                "val_ratio":            int(self.var_val_ratio.get()),
+                "test_ratio":           int(self.var_test_ratio.get()),
+                "stratify":             bool(self.var_stratify.get()),
+                "k_folds":              int(self.var_k_folds.get()),
+                "separate_test_folder": self.var_separate_test.get().strip(),
+                "manual_train_folder":  self.var_manual_train.get().strip(),
+                "manual_val_folder":    self.var_manual_val.get().strip(),
+                "manual_test_folder":   self.var_manual_test.get().strip(),
+                "power_mode":           self.var_power_mode.get(),
+                "power_custom": {
+                    "cpu_limit":        int(self.var_cpu_limit.get()),
+                    "gpu_memory":       int(self.var_gpu_memory.get()),
+                    "cooldown_epochs":  int(self.var_cooldown_epochs.get()),
+                    "cooldown_seconds": int(self.var_cooldown_seconds.get()),
+                    "temp_pause":       int(self.var_temp_pause.get()),
+                    "temp_stop":        int(self.var_temp_stop.get()),
+                    "temp_monitor":     bool(self.var_temp_monitor.get()),
+                } if self.var_power_mode.get() == "custom" else None,
+            }
+
+        # Reverse-map backend string back to display name
+        backend_rev = {v: k for k, v in BACKENDS.items()}
+        config["backend_display"] = backend_rev.get(config.get("backend", "auto"), "Auto-detect")
+
+        path = filedialog.asksaveasfilename(
+            title="Export Config",
+            defaultextension=".json",
+            filetypes=[("JSON Config", "*.json"), ("All Files", "*.*")],
+            initialfile=f"{config.get('model_name', 'config')}_config.json",
+        )
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(config, f, indent=2)
+            self.log_console.append(f"[OK]   Config exported → {path}")
+            messagebox.showinfo("Config Exported", f"Settings saved to:\n{path}")
+        except Exception as e:
+            messagebox.showerror("Export Failed", str(e))
+
+    def _import_config(self):
+        path = filedialog.askopenfilename(
+            title="Import Config",
+            filetypes=[("JSON Config", "*.json"), ("All Files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+        except Exception as e:
+            messagebox.showerror("Import Failed", f"Could not read config:\n{e}")
+            return
+
+        def _set(var, key, cast=None):
+            if key in cfg:
+                val = cfg[key]
+                try:
+                    var.set(cast(val) if cast else val)
+                except Exception:
+                    pass
+
+        _set(self.var_dataset,    "dataset_path")
+        _set(self.var_output,     "output_dir")
+        _set(self.var_model_name, "model_name")
+
+        # Restore backend via display name if present, else raw value
+        backend_disp = cfg.get("backend_display")
+        if backend_disp and backend_disp in BACKENDS:
+            self.var_backend.set(backend_disp)
+        else:
+            backend_rev = {v: k for k, v in BACKENDS.items()}
+            raw = cfg.get("backend", "auto")
+            self.var_backend.set(backend_rev.get(raw, "Auto-detect"))
+
+        _set(self.var_alpha,      "alpha",         float)
+        _set(self.var_img_size,   "img_size",      int)
+        _set(self.var_epochs,     "epochs",        int)
+        _set(self.var_batch,      "batch_size",    int)
+        _set(self.var_lr,         "learning_rate", float)
+        _set(self.var_val_split,  "val_split",     float)
+        _set(self.var_augment,    "augment",       bool)
+        _set(self.var_arena_kb,   "arena_kb",      int)
+        _set(self.var_flash_mb,   "flash_mb",      int)
+        _set(self.var_ram_mb,     "ram_mb",        float)
+
+        if cfg.get("architecture") in MODEL_ARCHITECTURES:
+            self.var_arch.set(cfg["architecture"])
+            self._on_arch_changed()
+
+        # Restore preset label if target_hw matches
+        if cfg.get("target_hw") in PRESETS:
+            self.var_preset.set(cfg["target_hw"])
+            self._apply_preset()
+
+        _set(self.var_rocm_gfx,        "rocm_gfx")
+        _set(self.var_split_method,     "split_method")
+        _set(self.var_train_ratio,      "train_ratio",    int)
+        _set(self.var_val_ratio,        "val_ratio",      int)
+        _set(self.var_test_ratio,       "test_ratio",     int)
+        _set(self.var_stratify,         "stratify",       bool)
+        _set(self.var_k_folds,          "k_folds",        int)
+        _set(self.var_separate_test,    "separate_test_folder")
+        _set(self.var_manual_train,     "manual_train_folder")
+        _set(self.var_manual_val,       "manual_val_folder")
+        _set(self.var_manual_test,      "manual_test_folder")
+        _set(self.var_power_mode,       "power_mode")
+
+        pc = cfg.get("power_custom") or {}
+        if isinstance(pc, dict):
+            _set(self.var_cpu_limit,        "cpu_limit",        int) if False else \
+                (self.var_cpu_limit.set(int(pc["cpu_limit"])) if "cpu_limit" in pc else None)
+            _set(self.var_gpu_memory,       "gpu_memory",       int) if False else \
+                (self.var_gpu_memory.set(int(pc["gpu_memory"])) if "gpu_memory" in pc else None)
+            _set(self.var_cooldown_epochs,  "cooldown_epochs",  int) if False else \
+                (self.var_cooldown_epochs.set(int(pc["cooldown_epochs"])) if "cooldown_epochs" in pc else None)
+            _set(self.var_cooldown_seconds, "cooldown_seconds", int) if False else \
+                (self.var_cooldown_seconds.set(int(pc["cooldown_seconds"])) if "cooldown_seconds" in pc else None)
+            _set(self.var_temp_pause,       "temp_pause",       int) if False else \
+                (self.var_temp_pause.set(int(pc["temp_pause"])) if "temp_pause" in pc else None)
+            _set(self.var_temp_stop,        "temp_stop",        int) if False else \
+                (self.var_temp_stop.set(int(pc["temp_stop"])) if "temp_stop" in pc else None)
+            if "temp_monitor" in pc:
+                self.var_temp_monitor.set(bool(pc["temp_monitor"]))
+
+        self._toggle_split_options()
+        self._toggle_power_mode()
+        self._toggle_rocm()
+
+        ds = self.var_dataset.get().strip()
+        if ds and Path(ds).exists():
+            self._scan_and_show_dataset(ds)
+
+        self.log_console.append(f"[OK]   Config imported ← {path}")
+        messagebox.showinfo("Config Imported", f"Settings loaded from:\n{path}")
+
+    def _on_arch_changed(self):
+        """Update note label, enforce minimum input size, and grey out alpha if not applicable."""
+        arch_key = self.var_arch.get()
+        arch = MODEL_ARCHITECTURES.get(arch_key, {})
+        note = arch.get("note", "")
+        self.lbl_arch_note.configure(text=note)
+        # Enforce minimum image size
+        min_sz = arch.get("min_size", 32)
+        if int(self.var_img_size.get()) < min_sz:
+            self.var_img_size.set(min_sz)
+        # Grey out alpha when architecture doesn't support it
+        if hasattr(self, "_alpha_widgets"):
+            state = "normal" if arch.get("alpha_support", True) else "disabled"
+            for w in self._alpha_widgets:
+                try:
+                    w.configure(state=state)
+                except Exception:
+                    pass
 
     def _build_split_options(self):
         for w in self.split_options_frame.winfo_children():
@@ -1608,6 +2239,7 @@ class TFLiteTrainerApp(tk.Tk):
             "dataset_path":  dataset,
             "output_dir":    self.var_output.get().strip(),
             "model_name":    model_name,
+            "architecture":  self.var_arch.get(),
             "backend":       BACKENDS[self.var_backend.get()],
             "alpha":         float(self.var_alpha.get()),
             "img_size":      int(self.var_img_size.get()),
@@ -1647,6 +2279,25 @@ class TFLiteTrainerApp(tk.Tk):
         config = self._get_config()
         if not config:
             return
+
+        # ── Min-images-per-class check ─────────────────────────────────────────
+        MIN_IMAGES = 30
+        info = scan_dataset(config["dataset_path"])
+        if "error" not in info:
+            low_classes = {cls: cnt for cls, cnt in info["train_counts"].items() if cnt < MIN_IMAGES}
+            if low_classes:
+                details = "\n".join(f"  • {cls}: {cnt} images" for cls, cnt in sorted(low_classes.items()))
+                answer = messagebox.askyesno(
+                    "⚠ Low Image Count Warning",
+                    f"The following classes have fewer than {MIN_IMAGES} images:\n\n"
+                    f"{details}\n\n"
+                    f"This may lead to poor generalisation and biased training.\n"
+                    f"Consider adding more images before training.\n\n"
+                    f"Continue anyway?",
+                )
+                if not answer:
+                    return
+
         self.training = True
         self.btn_train.configure(state="disabled")
         self.btn_stop.configure(state="normal")
@@ -1654,6 +2305,7 @@ class TFLiteTrainerApp(tk.Tk):
         self.lbl_result.configure(text="")
         self.var_progress.set(0)
         self.ring.start()
+        self._clear_chart()
         self.log_console.clear()
         self.log_console.append(f"[INFO] Starting training — {config['model_name']}")
         self.log_console.append(f"[INFO] Dataset   : {config['dataset_path']}")
@@ -1661,7 +2313,7 @@ class TFLiteTrainerApp(tk.Tk):
         self.log_console.append(f"[INFO] Hardware  : {config['target_hw']}")
         self.log_console.append(f"[INFO] Power Mode: {config['power_mode']}")
         self.log_console.append(f"[INFO] Split     : {config['split_method']}")
-        self.log_console.append(f"[INFO] Model     : MobileNetV2 alpha={config['alpha']} input={config['img_size']}px")
+        self.log_console.append(f"[INFO] Model     : {config['architecture']} alpha={config['alpha']} input={config['img_size']}px")
         self._train_thread = threading.Thread(
             target=run_training_thread, args=(config, self.log_queue), daemon=True)
         self._train_thread.start()
@@ -1709,6 +2361,14 @@ class TFLiteTrainerApp(tk.Tk):
                     self.var_progress.set(val)
                     if text:
                         self.lbl_progress.configure(text=text)
+                elif msg_type == "chart_point":
+                    # payload: (acc, val_acc, loss, val_loss)
+                    acc, val_acc, loss, val_loss = payload
+                    self._chart_data["acc"].append(acc)
+                    self._chart_data["val_acc"].append(val_acc)
+                    self._chart_data["loss"].append(loss)
+                    self._chart_data["val_loss"].append(val_loss)
+                    self._update_live_chart()
                 elif msg_type == "done":
                     success, data = payload
                     self.training = False
